@@ -51,6 +51,15 @@ export const updateTaskError = (id: string, error: string): Task | undefined => 
   return updatedTask;
 };
 
+export const updateTaskFull = (id: string, updates: Partial<Task>): Task | undefined => {
+  const task = tasks.get(id);
+  if (!task) return undefined;
+  
+  const updatedTask = { ...task, ...updates, updatedAt: new Date() };
+  tasks.set(id, updatedTask);
+  return updatedTask;
+};
+
 export const getTask = (id: string): Task | undefined => {
   return tasks.get(id);
 };

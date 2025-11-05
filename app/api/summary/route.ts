@@ -1,12 +1,15 @@
 import { NextResponse } from 'next/server';
 import { writeFile, mkdir, readFile, unlink } from 'fs/promises';
+import { createReadStream } from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
 import { OpenAI } from 'openai';
-import ffmpeg from 'ffmpeg-static';
-import { createTask, getTask, updateTaskProgress, updateTaskResult, updateTaskError } from '../../utils/taskManager';
+import ffmpeg from '@ffmpeg-installer/ffmpeg';
+import { createTask, getTask, updateTaskProgress, updateTaskResult, updateTaskError, updateTaskFull } from '../../utils/taskManager';
 import { splitVideoByTime, extractAudioFromSegment, getVideoDuration } from '../../utils/videoSplitter';
 import { mergeSummaries, parallelProcess } from '../../utils/summaryMerger';
+import { generateSentimentTrend } from '../../utils/sentimentAnalyzer';
+import { generateSummaryTimeline, extractKeyframes } from '../../utils/timelineGenerator';
 
 const openai = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
@@ -45,7 +48,7 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: 'No taskId provided' }, { status: 400 });
   }
 
-  const task = getTask(taskId);
+  const task = getTask(taskId as string);
   if (!task) {
     return NextResponse.json({ error: 'Task not found' }, { status: 404 });
   }
@@ -76,26 +79,23 @@ async function processVideo(file: File, taskId: string) {
       updateTaskProgress(taskId, { step: 'processing', percentage: 20 });
       
       // 分段视频
-      const segments = await splitVideoByTime(videoPath, 3600); // 每小时一个片段
+      const segments: string[] = await splitVideoByTime(videoPath, 3600); // 每小时一个片段
       
       // 并行提取音频和转录
       updateTaskProgress(taskId, { step: 'extracting_audio', percentage: 30 });
-      const segmentSummaries = await parallelProcess(segments, async (segmentPath) => {
+      const segmentTranscriptions: string[] = await parallelProcess(segments, async (segmentPath: string) => {
         // 提取音频
         const audioPath = await extractAudioFromSegment(segmentPath);
         // 转录音频
         const segmentTranscription = await transcribeAudio(audioPath);
-        // 生成片段摘要
-        const segmentSummary = await generateSummary(segmentTranscription);
         // 清理临时文件
         await unlink(segmentPath);
         await unlink(audioPath);
-        return segmentSummary;
+        return segmentTranscription;
       }, 3); // 并行处理3个片段
 
-      // 合并摘要
-      updateTaskProgress(taskId, { step: 'merging_summaries', percentage: 80 });
-      transcription = await mergeSummaries(segmentSummaries);
+      // 合并转录文本
+      transcription = segmentTranscriptions.join('\n\n');
     } else {
       // 短视频处理流程
       updateTaskProgress(taskId, { step: 'extracting_audio', percentage: 30 });
@@ -110,15 +110,24 @@ async function processVideo(file: File, taskId: string) {
     }
 
     // 生成最终摘要
-    updateTaskProgress(taskId, { step: 'generating_summary', percentage: 90 });
+    updateTaskProgress(taskId, { step: 'generating_summary', percentage: 70 });
     const summary = await generateSummary(transcription);
+
+    // 分析情感趋势
+    updateTaskProgress(taskId, { step: 'analyzing_sentiment', percentage: 80 });
+    const sentiment = await generateSentimentTrend(transcription, duration);
+
+    // 生成摘要时间轴
+    updateTaskProgress(taskId, { step: 'generating_timeline', percentage: 90 });
+    let timeline = await generateSummaryTimeline(transcription, duration);
+    timeline = await extractKeyframes(videoPath, timeline);
 
     // 清理临时文件
     await unlink(videoPath);
 
     // 更新任务结果
-    updateTaskProgress(taskId, { step: 'generating_summary', percentage: 100 });
-    updateTaskResult(taskId, summary);
+    updateTaskProgress(taskId, { step: 'generating_timeline', percentage: 100 });
+    updateTaskFull(taskId, { result: summary, sentiment, timeline });
   } catch (error) {
     console.error('Error processing video:', error);
     updateTaskError(taskId, (error as Error).message);
@@ -127,7 +136,12 @@ async function processVideo(file: File, taskId: string) {
 
 async function extractAudio(videoPath: string, audioPath: string) {
   return new Promise((resolve, reject) => {
-    const ffmpegProcess = spawn(ffmpeg, [
+    const ffmpegPath = ffmpeg.path;
+    if (!ffmpegPath) {
+      reject(new Error('FFmpeg binary not found'));
+      return;
+    }
+    const ffmpegProcess = spawn(ffmpegPath, [
       '-i', videoPath,
       '-vn',
       '-acodec', 'libmp3lame',
@@ -135,7 +149,7 @@ async function extractAudio(videoPath: string, audioPath: string) {
       audioPath,
     ]);
 
-    ffmpegProcess.on('close', (code) => {
+    (ffmpegProcess as any).on('close', (code: number) => {
       if (code === 0) {
         resolve(true);
       } else {
@@ -143,7 +157,7 @@ async function extractAudio(videoPath: string, audioPath: string) {
       }
     });
 
-    ffmpegProcess.on('error', (error) => {
+    (ffmpegProcess as any).on('error', (error: Error) => {
       reject(error);
     });
   });
@@ -153,9 +167,9 @@ async function transcribeAudio(audioPath: string) {
   const buffer = await readFile(audioPath);
   const filename = path.basename(audioPath);
   
+  // 使用 ReadStream 替代 Buffer 以避免类型错误
   const response = await openai.audio.transcriptions.create({
-    file: buffer,
-    filename: filename,
+    file: createReadStream(audioPath),
     model: 'whisper-1',
   });
 
