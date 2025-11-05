@@ -1,10 +1,15 @@
 import { spawn } from 'child_process';
 import path from 'path';
-import ffmpeg from 'ffmpeg-static';
+import ffmpeg from '@ffmpeg-installer/ffmpeg';
 
 // 获取视频时长
 export const getVideoDuration = async (videoPath: string): Promise<number> => {
   return new Promise((resolve, reject) => {
+    if (!ffmpeg) {
+      reject(new Error('FFmpeg binary not found'));
+      return;
+    }
+
     const args = [
       '-i', videoPath,
       '-v', 'error',
@@ -12,7 +17,7 @@ export const getVideoDuration = async (videoPath: string): Promise<number> => {
       '-of', 'csv=p=0',
     ];
 
-    const ffmpegProcess = spawn(ffmpeg.path, args);
+    const ffmpegProcess = spawn(ffmpeg, args);
     let durationOutput = '';
 
     ffmpegProcess.stdout.on('data', (data) => {
@@ -55,7 +60,7 @@ export const splitVideoByTime = async (videoPath: string, segmentDuration: numbe
         segmentPath,
       ];
 
-      const ffmpegProcess = spawn(ffmpeg.path, args);
+      const ffmpegProcess = spawn(ffmpeg, args);
 
       ffmpegProcess.on('close', (code) => {
         if (code === 0) {
@@ -88,7 +93,7 @@ export const extractAudioFromSegment = async (segmentPath: string): Promise<stri
       audioPath,
     ];
 
-    const ffmpegProcess = spawn(ffmpeg.path, args);
+    const ffmpegProcess = spawn(ffmpeg, args);
 
     ffmpegProcess.on('close', (code) => {
       if (code === 0) {
