@@ -1,4 +1,4 @@
-import { Task, TaskStatus, TaskProgress } from '../types/task';
+import { Task, TaskStatus, TaskProgress, SentimentAnalysisResult, SummaryTimelineItem } from '../types/task';
 
 // 简单的内存任务存储，生产环境应该使用数据库
 const tasks: Map<string, Task> = new Map();
@@ -33,11 +33,11 @@ export const updateTaskProgress = (id: string, progress: TaskProgress): Task | u
   return updatedTask;
 };
 
-export const updateTaskResult = (id: string, result: string): Task | undefined => {
+export const updateTaskResult = (id: string, result: string, sentiment?: SentimentAnalysisResult, timeline?: SummaryTimelineItem[]): Task | undefined => {
   const task = tasks.get(id);
   if (!task) return undefined;
   
-  const updatedTask = { ...task, result, status: 'completed' as const, updatedAt: new Date() };
+  const updatedTask = { ...task, result, sentiment, timeline, status: 'completed' as const, updatedAt: new Date() };
   tasks.set(id, updatedTask);
   return updatedTask;
 };
@@ -62,4 +62,8 @@ export const updateTaskFull = (id: string, updates: Partial<Task>): Task | undef
 
 export const getTask = (id: string): Task | undefined => {
   return tasks.get(id);
+};
+
+export const getTasks = (): Task[] => {
+  return Array.from(tasks.values());
 };

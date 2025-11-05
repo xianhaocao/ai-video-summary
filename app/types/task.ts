@@ -32,6 +32,7 @@ export interface Task {
   id: string;
   status: TaskStatus;
   progress: TaskProgress;
+  file?: any;
   result?: string;
   sentiment?: SentimentAnalysisResult;
   timeline?: SummaryTimelineItem[];

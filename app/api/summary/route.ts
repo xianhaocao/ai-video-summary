@@ -1,19 +1,7 @@
 import { NextResponse } from 'next/server';
-import { writeFile, mkdir, readFile, unlink } from 'fs/promises';
-import { createReadStream } from 'fs';
-import path from 'path';
-import { spawn } from 'child_process';
-import { OpenAI } from 'openai';
-import ffmpeg from '@ffmpeg-installer/ffmpeg';
-import { createTask, getTask, updateTaskProgress, updateTaskResult, updateTaskError, updateTaskFull } from '../../utils/taskManager';
-import { splitVideoByTime, extractAudioFromSegment, getVideoDuration } from '../../utils/videoSplitter';
-import { mergeSummaries, parallelProcess } from '../../utils/summaryMerger';
-import { generateSentimentTrend } from '../../utils/sentimentAnalyzer';
-import { generateSummaryTimeline, extractKeyframes } from '../../utils/timelineGenerator';
+import { createTask, getTask, getTasks, updateTaskStatus, updateTaskProgress, updateTaskFull, updateTaskError } from '../../utils/taskManager';
+import { videoQueue } from '../../utils/queue';
 
-const openai = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY,
-});
 
 export async function POST(request: Request) {
   try {
@@ -26,10 +14,22 @@ export async function POST(request: Request) {
 
     // 创建任务ID
     const taskId = crypto.randomUUID();
-    createTask(taskId);
 
-    // 异步处理视频
-    processVideo(file, taskId);
+    // 读取文件内容到Buffer
+    const buffer = Buffer.from(await file.arrayBuffer());
+    const fileData = {
+      name: file.name,
+      type: file.type,
+      buffer: buffer.toString('base64'),
+      size: file.size
+    };
+
+    // 创建任务并保存文件数据
+    createTask(taskId);
+    updateTaskFull(taskId, { file: fileData });
+
+    // 将任务添加到队列
+    await videoQueue.add({ file: fileData, taskId });
 
     // 返回任务ID供客户端查询状态
     return NextResponse.json({ taskId });
@@ -39,23 +39,77 @@ export async function POST(request: Request) {
   }
 }
 
-// 查询任务状态
+// 查询任务状态或获取所有任务
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const taskId = searchParams.get('taskId');
 
-  if (!taskId) {
-    return NextResponse.json({ error: 'No taskId provided' }, { status: 400 });
+  if (taskId) {
+    const task = getTask(taskId as string);
+    if (!task) {
+      return NextResponse.json({ error: 'Task not found' }, { status: 404 });
+    }
+    return NextResponse.json({ task });
+  } else {
+    // 返回所有任务
+    const tasks = getTasks();
+    return NextResponse.json({ tasks });
   }
-
-  const task = getTask(taskId as string);
-  if (!task) {
-    return NextResponse.json({ error: 'Task not found' }, { status: 404 });
-  }
-
-  return NextResponse.json({ task });
 }
 
+// 手动重试任务或设置任务优先级
+export async function PATCH(request: Request) {
+  try {
+    const { searchParams } = new URL(request.url);
+    const taskId = searchParams.get('taskId');
+    const priority = searchParams.get('priority');
+
+    if (!taskId) {
+      return NextResponse.json({ error: 'No taskId provided' }, { status: 400 });
+    }
+
+    const task = getTask(taskId as string);
+    if (!task) {
+      return NextResponse.json({ error: 'Task not found' }, { status: 404 });
+    }
+
+    // 如果提供了priority参数，则设置任务优先级
+    if (priority) {
+      const priorityValue = parseInt(priority, 10);
+      if (isNaN(priorityValue) || priorityValue < 1 || priorityValue > 10) {
+        return NextResponse.json({ error: 'Priority must be between 1 and 10' }, { status: 400 });
+      }
+
+      // 更新任务优先级
+      const jobs = await videoQueue.getJobs(['waiting', 'active', 'delayed']);
+      const job = jobs.find(j => j.data.taskId === taskId);
+      if (job) {
+        await job.updatePriority(priorityValue);
+      }
+
+      return NextResponse.json({ success: true, message: 'Task priority updated successfully' });
+    } 
+    // 否则，重试任务
+    else {
+      if (!task.file) {
+        return NextResponse.json({ error: 'Task file data not found' }, { status: 400 });
+      }
+
+      // 更新任务状态为pending并清除错误
+      updateTaskStatus(taskId as string, 'pending');
+      updateTaskProgress(taskId as string, { step: 'uploading', percentage: 0 });
+      updateTaskFull(taskId as string, { error: undefined });
+
+      // 将任务重新添加到队列
+      await videoQueue.add({ file: task.file, taskId: taskId as string });
+
+      return NextResponse.json({ success: true, message: 'Task retried successfully' });
+    }
+  } catch (error) {
+    console.error('Error:', error);
+    return NextResponse.json({ error: 'An error occurred' }, { status: 500 });
+  }
+}
 async function processVideo(file: File, taskId: string) {
   try {
     // 确保uploads目录存在
